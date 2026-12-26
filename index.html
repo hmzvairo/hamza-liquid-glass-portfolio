@@ -320,6 +320,10 @@ footer{padding:34px 0 48px;border-top:1px solid rgba(255,255,255,.09)}
 
 /* reveal system lives in MOTION SYSTEM v2 below */
 
+/* pixel-portal canvas: only alive while a reveal/burst is running */
+#pxfx{position:fixed;inset:0;z-index:40;pointer-events:none;display:none}
+@media print{#pxfx{display:none!important}}
+
 /* ============ MOTION SYSTEM v2 ============ */
 :root{--cut:cubic-bezier(.22,1.25,.36,1);--glide:cubic-bezier(.16,1,.3,1)}
 html{scroll-padding-top:112px}
@@ -884,11 +888,249 @@ html.perf-min .ambient::after{display:none}
     dividers.push(div);
   });
 
+
+  /* ---------- PIXEL PORTAL FX ----------
+     The viral pixel-square transition, translated from the render_v9
+     spec: a radial reveal through a grid of squares, glowing band edge,
+     a leading burst from the origin, debris breaking off the moving
+     band, drag-decayed rotating squares with flicker. Content behind
+     the band is uncovered and sharp; ahead of it, mosaic squares in
+     ink/plum shades cover it. Palette: wine/plum/mist on ink.
+     One fixed canvas, alive only while something animates. */
+  var fxCanvas = document.createElement("canvas");
+  fxCanvas.id = "pxfx"; fxCanvas.setAttribute("aria-hidden","true");
+  document.body.appendChild(fxCanvas);
+  var fxCtx = fxCanvas.getContext("2d");
+  var fxDpr = 1, fxW = 0, fxH = 0;
+  function fxResize(){
+    fxDpr = lite ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+    fxW = window.innerWidth; fxH = window.innerHeight;
+    fxCanvas.width = Math.round(fxW * fxDpr);
+    fxCanvas.height = Math.round(fxH * fxDpr);
+    fxCanvas.style.width = fxW + "px"; fxCanvas.style.height = fxH + "px";
+  }
+  fxResize();
+  window.addEventListener("resize", fxResize, {passive:true});
+  var fxEffects = [], fxParts = [];
+  var FX_BRIGHT = "#D79CBB", FX_MID = "#A34A77", FX_WINE = "#642444";
+  function fxEnabled(){
+    return !reduced && !document.documentElement.classList.contains("instant");
+  }
+  function fxRand(a,b){ return a + Math.random() * (b - a); }
+  /* leading burst: fast squares out of the origin, drag-decaying,
+     rotating, ~15% flicker, gone by ~half the reveal (doc coords) */
+  function fxBurst(x, y, count, cell, power){
+    if (!fxEnabled()) return;
+    for (var i = 0; i < count; i++){
+      var ang = Math.random() * Math.PI * 2, r = Math.random();
+      fxParts.push({x:x + fxRand(-8,8), y:y + fxRand(-8,8),
+        vx:Math.cos(ang) * fxRand(.55,1) * power,
+        vy:Math.sin(ang) * fxRand(.55,1) * power,
+        s:cell * (r < .55 ? 1 : r < .85 ? 1.4 : 2),
+        rot:fxRand(0,6.28), vr:fxRand(-3,3),
+        t:0, life:fxRand(.45,.65), drag:7,
+        col:Math.random() < .3 ? FX_BRIGHT : (Math.random() < .75 ? FX_MID : FX_WINE),
+        flick:Math.random() < .15});
+    }
+    wake();
+  }
+  /* edge debris: breaks off the outer side of the band, slower,
+     shrinks to 0.7 while fading, some flicker */
+  function fxDebris(x, y, ang, cell){
+    var a = ang + fxRand(-.45,.45), spd = fxRand(55,150), r = Math.random();
+    fxParts.push({x:x, y:y, vx:Math.cos(a) * spd, vy:Math.sin(a) * spd,
+      s:cell * (r < .8 ? 1 : r < .9 ? .7 : 1.4),
+      rot:0, vr:fxRand(-2,2), t:0, life:fxRand(.5,.95), drag:3.8,
+      col:Math.random() < .2 ? FX_BRIGHT : FX_MID,
+      flick:Math.random() < .2});
+  }
+  function startReveal(el, opts){
+    opts = opts || {};
+    if (!fxEnabled() || !el) return false;
+    if (fxEffects.length >= (lite ? 3 : 6)) return false;
+    var rect = el.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40 || rect.bottom < 0) return false;
+    if (rect.top > window.innerHeight * (opts.allowBelow ? 1.6 : 1.05)) return false;
+    var cell = Math.max(lite ? 16 : 20,
+      Math.sqrt(rect.width * rect.height / 1500)); /* cap the grid */
+    var cols = Math.max(2, Math.ceil(rect.width / cell));
+    var rows = Math.max(2, Math.ceil(rect.height / cell));
+    var oxF = .5, oyF = .5;
+    if (opts.docX != null){
+      oxF = (opts.docX - (rect.left + (window.scrollX || 0))) / rect.width;
+      oyF = (opts.docY - (rect.top + (window.scrollY || 0))) / rect.height;
+    }
+    var aspect = rect.height / rect.width, maxD = 0, cells = [];
+    for (var j = 0; j < rows; j++) for (var i = 0; i < cols; i++){
+      var dx = (i + .5) / cols - oxF, dy = ((j + .5) / rows - oyF) * aspect;
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (d > maxD) maxD = d;
+      cells.push({i:i, j:j, d:d, noise:Math.random(), shade:Math.random()});
+    }
+    cells.forEach(function(c){
+      c.t = clamp(c.d / maxD + (c.noise - .5) * .16, 0, 1.05);
+    });
+    var dur = opts.dur || clamp(.75 + Math.max(rect.width, rect.height) / 1400, .8, 1.15);
+    fxEffects.push({el:el, cells:cells, cols:cols, rows:rows, oxF:oxF, oyF:oyF,
+      maxD:maxD, cell:cell, burst:opts.burst !== false, burstDone:false,
+      start:performance.now() + (opts.delay || 0) * 1000, dur:dur * 1000});
+    wake();
+    return true;
+  }
+  function renderFX(now, dt){
+    if (!fxEffects.length && !fxParts.length){
+      if (fxCanvas.style.display !== "none") fxCanvas.style.display = "none";
+      return;
+    }
+    fxCanvas.style.display = "block";
+    var ctx = fxCtx, sy = window.scrollY || 0, e, i;
+    ctx.setTransform(fxDpr, 0, 0, fxDpr, 0, 0);
+    ctx.clearRect(0, 0, fxW, fxH);
+    for (e = fxEffects.length - 1; e >= 0; e--){
+      var fx = fxEffects[e], raw = (now - fx.start) / fx.dur;
+      if (raw < 0) continue;
+      var rect = fx.el.getBoundingClientRect();
+      if (!fx.burstDone){
+        fx.burstDone = true;
+        if (fx.burst) fxBurst(rect.left + fx.oxF * rect.width,
+          rect.top + sy + fx.oyF * rect.height,
+          lite ? 20 : 38, fx.cell, lite ? 420 : 560);
+      }
+      if (raw >= 1.12){ fxEffects.splice(e, 1); continue; }
+      /* ease-out band; monotonic, never un-reveals */
+      var p = raw >= 1 ? 1 + (raw - 1) * .6
+                       : 1 - Math.pow(1 - raw, 3);
+      /* geometry for the particle mask below */
+      fx._rect = rect; fx._rad = p * fx.maxD * rect.width;
+      fx._ox = rect.left + fx.oxF * rect.width;
+      fx._oy = rect.top + fx.oyF * rect.height;
+      if (rect.bottom < -80 || rect.top > fxH + 80) continue;
+      if (raw < 1){ /* debris off the moving band edge */
+        var n = lite ? 1 : 3, rad = p * fx.maxD * rect.width;
+        for (i = 0; i < n; i++){
+          var ang = Math.random() * Math.PI * 2;
+          var px = rect.left + fx.oxF * rect.width + Math.cos(ang) * rad;
+          var py = rect.top + fx.oyF * rect.height + Math.sin(ang) * rad;
+          if (px > rect.left - 10 && px < rect.right + 10 &&
+              py > rect.top - 10 && py < rect.bottom + 10)
+            fxDebris(px, py + sy, ang, fx.cell);
+        }
+      }
+      var cw = rect.width / fx.cols, ch = rect.height / fx.rows, band = .055;
+      for (i = 0; i < fx.cells.length; i++){
+        var c = fx.cells[i];
+        if (c.t <= p - band) continue; /* behind the band: sharp, uncovered */
+        var x = rect.left + c.i * cw, y = rect.top + c.j * ch;
+        if (c.t <= p + band){ /* glowing band edge */
+          var g = 1 - Math.abs(c.t - p) / band, inset = 1.5 - 1.5 * g;
+          ctx.globalAlpha = .55 + .45 * g;
+          ctx.fillStyle = g > .55 ? FX_BRIGHT : FX_MID;
+          if (!lite){ ctx.shadowColor = FX_MID; ctx.shadowBlur = 14 * g; }
+          ctx.fillRect(x + inset, y + inset, cw - inset * 2 + .5, ch - inset * 2 + .5);
+          ctx.shadowBlur = 0;
+        } else { /* ahead of the band: ink/plum mosaic, warming near the edge */
+          var near = clamp(1 - (c.t - p) / .14, 0, 1);
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = near > .6 ? "#4A1C38"
+            : c.shade < .45 ? "#100E1A" : c.shade < .7 ? "#1D1226"
+            : c.shade < .88 ? "#2A0E20" : "#3D1630";
+          ctx.fillRect(x + .75, y + .75, cw - 1.5, ch - 1.5);
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
+    for (i = fxParts.length - 1; i >= 0; i--){
+      var pt = fxParts[i];
+      pt.t += dt / 1000;
+      if (pt.t >= pt.life){ fxParts.splice(i, 1); continue; }
+      var dr = Math.exp(-pt.drag * dt / 1000);
+      pt.vx *= dr; pt.vy *= dr;
+      pt.x += pt.vx * dt / 1000; pt.y += pt.vy * dt / 1000;
+      pt.rot += pt.vr * dt / 1000;
+      var lt = pt.t / pt.life;
+      var a = lt < .45 ? 1 : 1 - (lt - .45) / .55;
+      if (pt.flick && Math.random() < .35) continue;
+      /* masked off revealed content: a square that crosses into the
+         revealed disc inside an element is not drawn, so what the
+         band has uncovered stays sharp and clean (render_v9 rule) */
+      var masked = false, pcx = pt.x, pcy = pt.y - sy;
+      for (e = 0; e < fxEffects.length; e++){
+        var mf = fxEffects[e];
+        if (!mf._rect) continue;
+        if (pcx >= mf._rect.left && pcx <= mf._rect.right &&
+            pcy >= mf._rect.top && pcy <= mf._rect.bottom){
+          var mdx = pcx - mf._ox, mdy = pcy - mf._oy;
+          if (mdx * mdx + mdy * mdy < mf._rad * mf._rad){ masked = true; break; }
+        }
+      }
+      if (masked) continue;
+      var size = pt.s * (lt < .45 ? 1 : .7 + .3 * a);
+      ctx.save();
+      ctx.translate(pt.x, pt.y - sy);
+      ctx.rotate(pt.rot);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = pt.col;
+      if (!lite && pt.col === FX_BRIGHT){ ctx.shadowColor = FX_MID; ctx.shadowBlur = 12; }
+      ctx.fillRect(-size / 2, -size / 2, size, size);
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+    if (!fxEffects.length && !fxParts.length) fxCanvas.style.display = "none";
+  }
+  /* section/card entrances: pixel dissolve instead of a plain fade,
+     honouring the existing stagger delay */
+  function maybePixelReveal(el){
+    if (el.closest("header")) return;
+    var d = parseFloat(getComputedStyle(el).getPropertyValue("--d")) || 0;
+    startReveal(el, {delay:d});
+  }
+  /* hero entrance: headline + phone assemble from the hero centre */
+  function startHeroReveal(){
+    if (!fxEnabled()) return;
+    var grid = document.querySelector(".hero-grid");
+    var gr = grid.getBoundingClientRect(), sy = window.scrollY || 0;
+    var cx = gr.left + gr.width / 2, cy = gr.top + sy + gr.height / 2;
+    startReveal(document.querySelector("h1"),
+      {docX:cx, docY:cy, dur:1.05, burst:true, allowBelow:true});
+    var stageEl = document.getElementById("phoneStage");
+    var phoneEl = document.getElementById("heroPhone");
+    stageEl.style.setProperty("--d", "0s");
+    var pr = phoneEl.getBoundingClientRect();
+    if (pr.top < window.innerHeight * .92){
+      startReveal(phoneEl, {docX:cx, docY:cy, dur:1.1, burst:false, allowBelow:true});
+    } else { /* stacked phone below the fold: reveal when it arrives */
+      var io = new IntersectionObserver(function(en){
+        if (!en[0].isIntersecting) return;
+        io.disconnect();
+        startReveal(phoneEl, {dur:1.05, burst:true});
+      }, {threshold:.3});
+      io.observe(phoneEl);
+    }
+  }
+  /* CTA pixel bursts: a small one on hover, a bigger one on press */
+  document.querySelectorAll(".btn").forEach(function(b){
+    var cool = 0;
+    b.addEventListener("pointerenter", function(){
+      if (!fine || reduced) return;
+      var now = performance.now();
+      if (now - cool < 1000) return;
+      cool = now;
+      var r = b.getBoundingClientRect();
+      fxBurst(r.left + r.width / 2, r.top + (window.scrollY || 0) + r.height / 2,
+        12, 10, 240);
+    }, {passive:true});
+    b.addEventListener("pointerdown", function(e){
+      fxBurst(e.clientX, e.clientY + (window.scrollY || 0),
+        lite ? 12 : 18, 11, 300);
+    }, {passive:true});
+  });
+
   /* ---------- scroll reveals (staggered cuts) ---------- */
   var revealIO = new IntersectionObserver(function(entries){
     entries.forEach(function(e){
       if (!e.isIntersecting) return;
       e.target.classList.add("in");
+      maybePixelReveal(e.target);
       setTimeout(function(){ e.target.classList.add("settled"); }, reduced ? 0 : 1250);
       revealIO.unobserve(e.target);
     });
@@ -903,6 +1145,7 @@ html.perf-min .ambient::after{display:none}
       var r=el.getBoundingClientRect();
       if (r.top < window.innerHeight*1.12 && r.bottom > -window.innerHeight*0.5){
         el.classList.add("in");
+        maybePixelReveal(el);
         setTimeout(function(){ el.classList.add("settled"); }, reduced?0:1100);
         revealIO.unobserve(el);
       }
@@ -1079,10 +1322,15 @@ html.perf-min .ambient::after{display:none}
   /* ---------- before / after, interpolated ---------- */
   var baStage=document.getElementById("baStage"), baRange=document.getElementById("baRange");
   var baLabelL=baStage.querySelector(".ba-label.l"), baLabelR=baStage.querySelector(".ba-label.r");
-  var ba = {tgt:55, cur:55, touched:false, hintStart:-1};
+  var ba = {tgt:55, cur:55, touched:false, hintStart:-1, dragging:false};
   baRange.addEventListener("input", function(){ ba.tgt=+baRange.value; ba.touched=true; ba.hintStart=-1; wake(); });
-  baStage.addEventListener("pointerdown", function(){ ba.touched=true; ba.hintStart=-1; baStage.classList.add("dragging"); wake(); });
-  window.addEventListener("pointerup", function(){ baStage.classList.remove("dragging"); });
+  baStage.addEventListener("pointerdown", function(e){
+    ba.touched=true; ba.hintStart=-1; ba.dragging=true;
+    baStage.classList.add("dragging");
+    fxBurst(e.clientX, e.clientY + (window.scrollY || 0), lite ? 10 : 16, 12, 260);
+    wake();
+  });
+  window.addEventListener("pointerup", function(){ ba.dragging=false; baStage.classList.remove("dragging"); });
   new IntersectionObserver(function(en){
     if (en[0].isIntersecting && !ba.touched && !reduced && ba.hintStart<0){
       ba.hintStart = performance.now(); wake();
@@ -1197,6 +1445,12 @@ html.perf-min .ambient::after{display:none}
     }
     d.btn.addEventListener("click", function(){
       userTouchedDemo=true;
+      if (!d.playing){
+        var ph = card.querySelector(".mini-phone").getBoundingClientRect();
+        fxBurst(ph.left + ph.width / 2,
+          ph.top + (window.scrollY || 0) + ph.height / 2,
+          lite ? 16 : 26, lite ? 14 : 17, lite ? 340 : 440);
+      }
       setDemo(d, !d.playing);
     });
     demos.push(d);
@@ -1284,6 +1538,7 @@ html.perf-min .ambient::after{display:none}
     if (ba.hintStart>0 || Math.abs(ba.cur-ba.tgt)>0.01) return true;
     if (Math.abs(scrub.cur-scrub.tgt)>0.01) return true;
     if (demos.some(function(d){ return d.playing; })) return true;
+    if (fxEffects.length || fxParts.length) return true;
     if (reduced) return false;
     if (heroVisible) return true; /* caption cycle (+ phone bob on desktop) */
     if (tilts.some(function(st){ return st.hov>0 || st.chov>0.003 || Math.abs(st.cx)>0.003; })) return true;
@@ -1308,6 +1563,7 @@ html.perf-min .ambient::after{display:none}
       tilts.forEach(function(st){ st.el.style.transform=""; st.hov=0; });
       magnets.forEach(function(st){ st.el.style.transform=""; });
       phone.style.transform="";
+      fxResize();
     } else if (!document.documentElement.classList.contains("perf-min")){
       document.documentElement.classList.add("perf-min");
     }
@@ -1384,10 +1640,20 @@ html.perf-min .ambient::after{display:none}
       if (d.playing){ d.t+=dt; renderDemo(d); }
     });
 
+    if (ba.dragging && Math.abs(ba.tgt - ba.cur) > .05){
+      var br = baStage.getBoundingClientRect();
+      fxDebris(br.left + ba.cur / 100 * br.width,
+        br.top + (window.scrollY || 0) + Math.random() * br.height,
+        Math.random() < .5 ? 0 : Math.PI, lite ? 13 : 16);
+    }
+    renderFX(now, dt);
+
     if (needsFrame()) rafId=requestAnimationFrame(loop);
   }
   document.addEventListener("visibilitychange", function(){
     if (document.hidden){
+      fxEffects.length = 0; fxParts.length = 0;
+      fxCanvas.style.display = "none";
       demos.forEach(function(d){ if (d.playing) setDemo(d,false); });
       marquee.classList.add("mq-off");
     } else {
@@ -1395,6 +1661,7 @@ html.perf-min .ambient::after{display:none}
       wake();
     }
   });
+  startHeroReveal();
   wake();
 })();
 </script>
